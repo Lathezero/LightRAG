@@ -603,6 +603,95 @@ You can test the API endpoints using the provided curl commands or through the S
 4. Query the system using the query endpoints
 5. Trigger document scan if new files are put into the inputs directory
 
+### Batch Query (submit multiple questions at once)
+
+To avoid one-by-one conversations, LightRAG exposes two batch endpoints:
+
+- `POST /query/batch`: returns non-streaming answers for multiple questions (optionally with references and chunk content).
+- `POST /query/data/batch`: returns structured retrieval data (entities, relationships, chunks, references) without LLM generation.
+
+The request body supports shared parameters (e.g., `mode`, `top_k`, `keywords`) and a `queries` array of questions. Use `max_concurrent` to control concurrency.
+
+Example: batch text query
+
+```bash
+curl -X POST 'http://localhost:9621/query/batch' \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "queries": [
+      {"query": "What is LightRAG?"},
+      {"query": "Which query modes are supported?"}
+    ],
+    "mode": "mix",
+    "include_references": true,
+    "include_chunk_content": true,
+    "top_k": 6,
+    "max_concurrent": 4
+  }'
+```
+
+Example response (abridged):
+
+```json
+{
+  "results": [
+    {
+      "response": "LightRAG is a graph-augmented RAG system...",
+      "references": [
+        {"reference_id": "1", "file_path": "/docs/intro.md", "content": ["..."]}
+      ]
+    },
+    {
+      "response": "Supported modes include local/global/hybrid/mix/naive...",
+      "references": []
+    }
+  ]
+}
+```
+
+Example: batch structured data query
+
+```bash
+curl -X POST 'http://localhost:9621/query/data/batch' \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "queries": [
+      {"query": "What are the core entities?"},
+      {"query": "Relationships related to Scrooge"}
+    ],
+    "mode": "mix",
+    "top_k": 6,
+    "chunk_top_k": 12,
+    "max_concurrent": 4
+  }'
+```
+
+Example response (abridged):
+
+```json
+{
+  "results": [
+    {
+      "entities": [{"name": "LightRAG", "type": "system"}],
+      "relationships": [{"source": "LightRAG", "target": "Graph", "type": "uses"}],
+      "chunks": [{"chunk_id": "c1", "score": 0.89}],
+      "references": []
+    },
+    {
+      "entities": [{"name": "Scrooge", "type": "character"}],
+      "relationships": [{"source": "Scrooge", "target": "Nephew", "type": "family"}],
+      "chunks": [{"chunk_id": "c2", "score": 0.83}],
+      "references": []
+    }
+  ]
+}
+```
+
+Notes:
+- Default concurrency is governed by server config; set `max_concurrent` to limit.
+- `include_chunk_content=true` only takes effect when `include_references=true`.
+- Batch endpoints share the same parameter semantics as single `/query` and `/query/data`.
+
 ## Asynchronous Document Indexing with Progress Tracking
 
 LightRAG implements asynchronous document indexing to enable frontend monitoring and querying of document processing progress. Upon uploading files or inserting text through designated endpoints, a unique Track ID is returned to facilitate real-time progress monitoring.

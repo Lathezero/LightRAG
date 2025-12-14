@@ -607,6 +607,95 @@ LightRAG 中的文档处理流程有些复杂，分为两个主要阶段：提�
 4. 使用查询端点查询系统
 5. 如果在输入目录中放入新文件，触发文档扫描
 
+### 批量查询（一次提交多个问题）
+
+为减少逐条提问的繁琐，LightRAG 提供两个批量查询端点：
+
+- `POST /query/batch`：针对多个问题，返回非流式的文本答案（可选参考与块内容）。
+- `POST /query/data/batch`：针对多个问题，返回结构化检索数据（实体、关系、块、参考），不进行 LLM 生成。
+
+请求体支持共享参数（如 `mode`, `top_k`, `keywords` 等），并通过 `queries` 数组传入多条问题。可选参数 `max_concurrent` 控制并发度。
+
+示例：批量文本查询
+
+```bash
+curl -X POST 'http://localhost:9621/query/batch' \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "queries": [
+      {"query": "LightRAG 是什么？"},
+      {"query": "支持哪些查询模式？"}
+    ],
+    "mode": "mix",
+    "include_references": true,
+    "include_chunk_content": true,
+    "top_k": 6,
+    "max_concurrent": 4
+  }'
+```
+
+响应示例（简化）：
+
+```json
+{
+  "results": [
+    {
+      "response": "LightRAG 是一种结合图谱与向量检索的 RAG 系统...",
+      "references": [
+        {"reference_id": "1", "file_path": "/docs/intro.md", "content": ["..."]}
+      ]
+    },
+    {
+      "response": "支持 local/global/hybrid/mix/naive 等模式...",
+      "references": []
+    }
+  ]
+}
+```
+
+示例：批量结构化数据查询
+
+```bash
+curl -X POST 'http://localhost:9621/query/data/batch' \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "queries": [
+      {"query": "核心实体有哪些？"},
+      {"query": "与 Scrooge 相关的关系"}
+    ],
+    "mode": "mix",
+    "top_k": 6,
+    "chunk_top_k": 12,
+    "max_concurrent": 4
+  }'
+```
+
+响应示例（简化）：
+
+```json
+{
+  "results": [
+    {
+      "entities": [{"name": "LightRAG", "type": "system"}],
+      "relationships": [{"source": "LightRAG", "target": "Graph", "type": "uses"}],
+      "chunks": [{"chunk_id": "c1", "score": 0.89}],
+      "references": []
+    },
+    {
+      "entities": [{"name": "Scrooge", "type": "character"}],
+      "relationships": [{"source": "Scrooge", "target": "Nephew", "type": "family"}],
+      "chunks": [{"chunk_id": "c2", "score": 0.83}],
+      "references": []
+    }
+  ]
+}
+```
+
+注意：
+- 默认并发由服务端配置决定；如需限制，请设置 `max_concurrent`。
+- `include_chunk_content=true` 仅在 `include_references=true` 时生效。
+- 批量接口与单条 `/query`、`/query/data` 支持相同的查询参数语义。
+
 ## 异步文档索引与进度跟踪
 
 LightRAG采用异步文档索引机制，便于前端监控和查询文档处理进度。用户通过指定端点上传文件或插入文本时，系统将返回唯一的跟踪ID，以便实时监控处理进度。

@@ -5,6 +5,7 @@ This module contains all query-related routes for the LightRAG API.
 import json
 import logging
 from typing import Any, Dict, List, Literal, Optional
+import asyncio
 
 from fastapi import APIRouter, Depends, HTTPException
 from lightrag.base import QueryParam
@@ -191,6 +192,83 @@ class StreamChunkResponse(BaseModel):
     error: Optional[str] = Field(
         default=None, description="Error message if processing fails"
     )
+
+
+class BatchQueryRequest(BaseModel):
+    """Batch query request with shared parameters applied to all queries."""
+
+    queries: List[str] = Field(
+        min_length=1,
+        description="List of query texts (each min length 3)",
+    )
+
+    # Shared parameters (same as QueryRequest, excluding 'query' and 'stream')
+    mode: Literal["local", "global", "hybrid", "naive", "mix", "bypass"] = Field(
+        default="mix", description="Query mode"
+    )
+    only_need_context: Optional[bool] = Field(
+        default=None,
+        description="If True, only returns retrieved context without generating responses.",
+    )
+    only_need_prompt: Optional[bool] = Field(
+        default=None,
+        description="If True, only returns generated prompts without responses.",
+    )
+    response_type: Optional[str] = Field(
+        min_length=1,
+        default=None,
+        description="Response format preference, e.g. 'Multiple Paragraphs'",
+    )
+    top_k: Optional[int] = Field(
+        ge=1,
+        default=None,
+        description="Number of top items to retrieve per query",
+    )
+    chunk_top_k: Optional[int] = Field(
+        ge=1,
+        default=None,
+        description="Number of text chunks to retrieve initially from vector search",
+    )
+    max_entity_tokens: Optional[int] = Field(default=None, ge=1)
+    max_relation_tokens: Optional[int] = Field(default=None, ge=1)
+    max_total_tokens: Optional[int] = Field(default=None, ge=1)
+    hl_keywords: list[str] = Field(default_factory=list)
+    ll_keywords: list[str] = Field(default_factory=list)
+    conversation_history: Optional[List[Dict[str, Any]]] = Field(default=None)
+    user_prompt: Optional[str] = Field(default=None)
+    enable_rerank: Optional[bool] = Field(default=None)
+    include_references: Optional[bool] = Field(default=True)
+    include_chunk_content: Optional[bool] = Field(default=False)
+    max_concurrent: Optional[int] = Field(
+        default=4,
+        ge=1,
+        description="Max concurrent queries to process in the batch",
+    )
+
+    @field_validator("queries", mode="after")
+    @classmethod
+    def queries_strip_and_filter(cls, queries: List[str]) -> List[str]:
+        cleaned = [q.strip() for q in queries if isinstance(q, str)]
+        if not cleaned:
+            raise ValueError("queries must contain at least one non-empty string")
+        for q in cleaned:
+            if len(q) < 3:
+                raise ValueError("each query must be at least 3 characters long")
+        return cleaned
+
+    def to_query_param(self) -> "QueryParam":
+        # Build QueryParam from shared fields; stream is always False for batch endpoint
+        request_data = self.model_dump(
+            exclude_none=True,
+            exclude={
+                "queries",
+                "include_chunk_content",
+                "max_concurrent",
+            },
+        )
+        param = QueryParam(**request_data)
+        param.stream = False
+        return param
 
 
 def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
@@ -452,6 +530,111 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                 return QueryResponse(response=response_content, references=references)
             else:
                 return QueryResponse(response=response_content, references=None)
+        except Exception as e:
+            trace_exception(e)
+            raise HTTPException(status_code=500, detail=str(e))
+
+    @router.post(
+        "/query/batch",
+        dependencies=[Depends(combined_auth)],
+        responses={
+            200: {
+                "description": "Batch RAG query response for multiple questions",
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "results": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "response": {"type": "string"},
+                                            "references": {
+                                                "type": "array",
+                                                "items": {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "reference_id": {"type": "string"},
+                                                        "file_path": {"type": "string"},
+                                                        "content": {
+                                                            "type": "array",
+                                                            "items": {"type": "string"},
+                                                        },
+                                                    },
+                                                },
+                                            },
+                                        },
+                                        "required": ["response"],
+                                    },
+                                }
+                            },
+                            "required": ["results"],
+                        },
+                        "examples": {
+                            "simple_batch": {
+                                "summary": "Two questions processed in one call",
+                                "value": {
+                                    "results": [
+                                        {"response": "Answer to Q1", "references": []},
+                                        {"response": "Answer to Q2", "references": []},
+                                    ]
+                                },
+                            }
+                        },
+                    }
+                },
+            },
+            400: {
+                "description": "Bad Request - Invalid input parameters",
+                "content": {"application/json": {"schema": {"type": "object"}}},
+            },
+            500: {
+                "description": "Internal Server Error - Batch query failed",
+                "content": {"application/json": {"schema": {"type": "object"}}},
+            },
+        },
+    )
+    async def query_text_batch(request: BatchQueryRequest):
+        """Process multiple queries in one request, returning non-streaming answers for each."""
+        try:
+            param = request.to_query_param()
+            semaphore = asyncio.Semaphore(request.max_concurrent or 4)
+
+            async def process_one(q: str) -> Dict[str, Any]:
+                async with semaphore:
+                    result = await rag.aquery_llm(q, param=param)
+                    llm_response = result.get("llm_response", {})
+                    data = result.get("data", {})
+                    references = data.get("references", [])
+
+                    # Enrich references with chunk content if requested
+                    if request.include_references and request.include_chunk_content:
+                        chunks = data.get("chunks", [])
+                        ref_id_to_content: Dict[str, List[str]] = {}
+                        for chunk in chunks:
+                            ref_id = chunk.get("reference_id", "")
+                            content = chunk.get("content", "")
+                            if ref_id and content:
+                                ref_id_to_content.setdefault(ref_id, []).append(content)
+                        enriched = []
+                        for ref in references:
+                            ref_copy = ref.copy()
+                            rid = ref.get("reference_id", "")
+                            if rid in ref_id_to_content:
+                                ref_copy["content"] = ref_id_to_content[rid]
+                            enriched.append(ref_copy)
+                        references = enriched
+
+                    response_content = llm_response.get("content", "") or "No relevant context found for the query."
+                    if request.include_references:
+                        return {"response": response_content, "references": references}
+                    else:
+                        return {"response": response_content, "references": None}
+
+            results = await asyncio.gather(*(process_one(q) for q in request.queries))
+            return {"results": results}
         except Exception as e:
             trace_exception(e)
             raise HTTPException(status_code=500, detail=str(e))
@@ -1155,6 +1338,69 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                     message="Invalid response type",
                     data={},
                 )
+        except Exception as e:
+            trace_exception(e)
+            raise HTTPException(status_code=500, detail=str(e))
+
+    @router.post(
+        "/query/data/batch",
+        dependencies=[Depends(combined_auth)],
+        responses={
+            200: {
+                "description": "Batch structured data retrieval for multiple queries",
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "results": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "status": {"type": "string"},
+                                            "message": {"type": "string"},
+                                            "data": {"type": "object"},
+                                            "metadata": {"type": "object"},
+                                        },
+                                        "required": ["status", "message", "data"],
+                                    },
+                                }
+                            },
+                            "required": ["results"],
+                        }
+                    }
+                },
+            }
+        },
+    )
+    async def query_data_batch(request: BatchQueryRequest):
+        """Process multiple queries and return structured retrieval data for each."""
+        try:
+            param = request.to_query_param()
+            semaphore = asyncio.Semaphore(request.max_concurrent or 4)
+
+            async def process_one(q: str) -> Dict[str, Any]:
+                async with semaphore:
+                    resp = await rag.aquery_data(q, param=param)
+                    if isinstance(resp, dict):
+                        # Ensure minimal required fields
+                        return {
+                            "status": resp.get("status", "success"),
+                            "message": resp.get("message", ""),
+                            "data": resp.get("data", {}),
+                            "metadata": resp.get("metadata", {}),
+                        }
+                    else:
+                        return {
+                            "status": "failure",
+                            "message": "Invalid response type",
+                            "data": {},
+                            "metadata": {},
+                        }
+
+            results = await asyncio.gather(*(process_one(q) for q in request.queries))
+            return {"results": results}
         except Exception as e:
             trace_exception(e)
             raise HTTPException(status_code=500, detail=str(e))
